@@ -11,14 +11,24 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 
+const PUBLIC_DIR = path.join(__dirname, "public");
+const INDEX_FILE = path.join(PUBLIC_DIR, "index.html");
+
 const PORT = process.env.PORT || 3000;
 const SITE_NAME = process.env.SITE_NAME || "Chishtiya Academy";
-const SITE_URL = process.env.SITE_URL || `http://localhost:${PORT}`;
+const SITE_URL = process.env.SITE_URL
+    || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : `http://localhost:${PORT}`);
 
 const MODEL = process.env.OPENROUTER_MODEL || "openai/gpt-4o";
 
+// Vercel sets VERCEL=1 inside its serverless environment
+const IS_VERCEL = process.env.VERCEL === "1";
+
 // Security settings
 app.disable("x-powered-by");
+
+// Vercel forwards requests through a proxy, so trust it for correct client IPs
+app.set("trust proxy", 1);
 
 app.use(helmet({
     contentSecurityPolicy: false
@@ -38,15 +48,19 @@ const chatLimiter = rateLimit({
 });
 
 // OpenRouter connection
-const openai = new OpenAI({
-    baseURL: "https://openrouter.ai/api/v1",
-    apiKey: process.env.OPENROUTER_API_KEY,
+// Created lazily so the server can start (and /api/health can respond)
+// even when OPENROUTER_API_KEY is not configured yet.
+function createOpenRouterClient() {
+    return new OpenAI({
+        baseURL: "https://openrouter.ai/api/v1",
+        apiKey: process.env.OPENROUTER_API_KEY,
 
-    defaultHeaders: {
-        "HTTP-Referer": SITE_URL,
-        "X-OpenRouter-Title": SITE_NAME
-    }
-});
+        defaultHeaders: {
+            "HTTP-Referer": SITE_URL,
+            "X-OpenRouter-Title": SITE_NAME
+        }
+    });
+}
 
 // AI personality and instructions
 const systemPrompt = `
@@ -88,9 +102,11 @@ app.post("/api/chat", chatLimiter, async (req, res) => {
 
         if (!process.env.OPENROUTER_API_KEY) {
             return res.status(500).json({
-                error: "OpenRouter API key is missing in .env"
+                error: "OpenRouter API key is missing. Configure OPENROUTER_API_KEY on the server."
             });
         }
+
+        const openai = createOpenRouterClient();
 
         const incomingMessages = req.body.messages;
 
@@ -171,18 +187,60 @@ app.post("/api/chat", chatLimiter, async (req, res) => {
 
 });
 
-// Serve website files
-app.use(express.static(__dirname));
+// The application homepage is also available at /app.
+// It serves the same single-page app as /, so existing /app links work
+// and the URL stays on /app. Hash routes (#courses, #contact, ...) are client-side.
+app.get(["/app", "/app/*"], (req, res) => {
+    res.sendFile(INDEX_FILE);
+});
 
-// Start server
-app.listen(PORT, () => {
+// Serve the frontend. Locally Express serves public/.
+// On Vercel, files inside public/ are served by the CDN (express.static is skipped there),
+// so both environments use the same directory.
+app.use(express.static(PUBLIC_DIR, {
+    index: "index.html",
+    dotfiles: "deny"
+}));
 
-    console.log("--------------------------------");
-    console.log(" CHISHTIYA ACADEMY AI");
-    console.log("--------------------------------");
+// Keep unknown API routes as JSON so a frontend fallback can never intercept them.
+app.use("/api", (req, res) => {
+    res.status(404).json({
+        error: "API route not found."
+    });
+});
 
-    console.log(`Website: http://localhost:${PORT}`);
-    console.log(`Model: ${MODEL}`);
-    console.log("OpenRouter server started!");
+// Keep errors inside the Express app/serverless function.
+app.use((err, req, res, next) => {
+
+    console.error("Server Error:", err.message);
+
+    if (res.headersSent) {
+        return next(err);
+    }
+
+    res.status(500).json({
+        error: "Internal server error."
+    });
 
 });
+
+// Start a normal HTTP server for local development.
+// On Vercel the exported app is invoked directly as a serverless function.
+if (!IS_VERCEL) {
+
+    app.listen(PORT, () => {
+
+        console.log("--------------------------------");
+        console.log(" CHISHTIYA ACADEMY AI");
+        console.log("--------------------------------");
+
+        console.log(`Website: http://localhost:${PORT}`);
+        console.log(`App route: http://localhost:${PORT}/app`);
+        console.log(`Model: ${MODEL}`);
+        console.log("OpenRouter server started!");
+
+    });
+
+}
+
+export default app;
